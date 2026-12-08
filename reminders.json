@@ -1,12 +1,13 @@
 {
- "SNXX:spot": {
-  "name": "SNXX",
-  "utc": "2026-12-08 14:30",
-  "product": "Spot, Convert, Deposits",
-  "market": "spot",
-  "title": "Binance Will Support Tradr 2X Long SNDK ETF (SNXX) 1-for-8 Reverse Stock Split via bStocks",
-  "code": "132fa53e22364ae894398952b56e779e",
+ "SNXXUSDT:futures": {
+  "name": "SNXXUSDT",
+  "utc": "2026-12-08 02:45",
+  "product": "선물",
+  "market": "futures",
+  "title": "Contract Size Adjustment Completion Time of USDⓈ-Margined SNXXUSDT Perpetual Contract Will Be Postponed (2026-12-08)",
+  "code": "ff5b128950214e5bb78bc000f5c6cd44",
   "factor": 8.0,
-  "sent": false
+  "sent": false,
+  "reports_sent": []
  }
 }

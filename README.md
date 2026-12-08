@@ -34,12 +34,22 @@
 리마인더에는 먼저 재개된 선물 가격과 환산가의 차이도 참고로 보여줍니다.
 이미 지나간 공지의 재개 일정을 등록하려면: `python binance_alert.py --remind-from <공지코드>`
 
+## 재개 후 변동성 리포트
+
+선물 거래가 재개되면 15분 후, 60분 후에 `📊 재개 N분 후 변동성` 메시지를 보냅니다
+(정지 직전 가격·환산가, 재개 첫 거래, 고가/저가와 시각, 평소 1시간 고저폭 대비 몇 배인지).
+GitHub Actions 지연 때문에 실제로는 몇 분 늦게 오며, 늦게 확인하면 가장 최근 시점 리포트 하나만 보냅니다.
+
+리마인더·환산가·재개 후 리포트는 기본으로 **선물만** 보냅니다 (`alert_markets`).
+
 ## config.json 옵션
 
 - `poll_interval_sec`: 확인 간격(초)
 - `enabled_categories`: 받을 분류. 예) 배당을 끄려면 `"dividend"` 삭제
 - `extra_keywords`: 이 단어가 제목에 있으면 무조건 알림 (예: `["SNXX", "NVDA"]`)
 - `exclude_keywords`: 이 단어가 있으면 무시 (예: `["Binance Alpha"]`)
+- `post_resume_report_minutes`: 재개 후 리포트 시점(분), 예: `[15, 60]` (빈 목록 = 끔)
+- `alert_markets`: `["futures"]` 선물만 / `["futures", "spot"]` 현물도
 - `resume_reminder_minutes`: 재개 몇 분 전에 리마인더를 보낼지 (0 = 끔)
 - `always_send_catalog_ids`: 키워드와 상관없이 모두 보낼 게시판 (48 신규상장, 161 상장폐지)
 

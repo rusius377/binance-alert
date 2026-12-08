@@ -92,6 +92,10 @@ DEFAULT_CONFIG = {
     "schedule_categories": ["split", "contract"],
     # 거래 재개 몇 분 전에 리마인더를 보낼지 (0 이면 끔). GitHub Actions는 5~15분 늦을 수 있음
     "resume_reminder_minutes": 30,
+    # 재개 후 몇 분 시점에 변동성 리포트를 보낼지 (빈 목록이면 끔)
+    "post_resume_report_minutes": [15, 60],
+    # 리마인더·환산가·재개 후 리포트를 받을 시장: "futures"(선물), "spot"(현물)
+    "alert_markets": ["futures"],
     # 제목에 이 단어가 있으면 무조건 알림 (예: 관심 종목 티커)
     "extra_keywords": [],
     # 제목에 이 단어가 있으면 무시
@@ -387,7 +391,7 @@ def _already_adjusted(fut, spot, factor):
     return abs(r - math.log(factor)) < abs(r)
 
 
-def conversion_lines(article, schedule, factor):
+def conversion_lines(article, schedule, factor, markets=("futures",)):
     """공지 알림용: 아직 분할 반영 전인 시장의 현재가 → 환산가."""
     tickers = extract_tickers(article["title"])
     if not factor or not tickers:
@@ -398,7 +402,7 @@ def conversion_lines(article, schedule, factor):
     prices = current_prices(tickers[0])
     lines = []
     for market, name in (("spot", "현물"), ("futures", "선물")):
-        if market not in prices:
+        if market not in prices or market not in markets:
             continue
         sym, p = prices[market]
         resumed = [it for it in schedule if it["market"] == market and "재개" in it["label"]
@@ -453,7 +457,7 @@ def format_message(article, result, cfg, schedule=None, factor=None):
         extra += f"\n<b>일정 (KST)</b>\n<pre>{block}</pre>"
     if factor:
         try:
-            conv = conversion_lines(article, schedule, factor)
+            conv = conversion_lines(article, schedule, factor, tuple(cfg.get("alert_markets") or ["futures"]))
         except Exception as e:
             log(f"환산 가격 조회 실패: {e}")
             conv = []
@@ -487,23 +491,26 @@ def save_reminders(rem):
 
 
 def add_reminders(article, schedule, cfg, factor=None):
-    """일정 중 거래 재개(현물/선물)를 리마인더로 등록. 같은 종목·시장은 최신 공지로 덮어씀(연기/조기완료 반영)."""
-    if not cfg.get("resume_reminder_minutes"):
-        return
+    """일정 중 거래 재개를 리마인더/재개 후 리포트 대상으로 등록.
+    alert_markets(기본: 선물)만 등록. 같은 종목·시장은 최신 공지로 덮어씀(연기/조기완료 반영)."""
+    markets = set(cfg.get("alert_markets") or ["futures"])
     resumes = [it for it in schedule if "재개" in it["label"] and not it["after"]]
-    trading = [it for it in resumes if it["market"] in ("spot", "futures")]
-    if not trading and resumes:
-        trading = resumes[:1]
+    trading = [it for it in resumes if it["market"] in markets]
     tickers = extract_tickers(article["title"])
     name = tickers[0] if tickers else article["title"][:40]
+    keep_until = timedelta(minutes=max(cfg.get("post_resume_report_minutes") or [0]) + REPORT_GRACE_MIN)
     rem = load_reminders()
     changed = False
     for it in trading:
-        if _parse_utc(it["utc"]) <= now_utc():
+        if _parse_utc(it["utc"]) + keep_until <= now_utc():
             continue
         key = f"{name}:{it['market']}"
+        old = rem.get(key, {})
         rem[key] = {"name": name, "utc": it["utc"], "product": it["product"], "market": it["market"],
-                    "title": article["title"], "code": article["code"], "factor": factor, "sent": False}
+                    "title": article["title"], "code": article["code"],
+                    "factor": factor or old.get("factor"),  # 완료/연기 공지엔 비율이 없으므로 이전 값 유지
+                    "sent": old.get("sent", False) if old.get("utc") == it["utc"] else False,
+                    "reports_sent": old.get("reports_sent", [])}
         log(f"리마인더 등록: {key} → {_to_kst(it['utc'])} KST")
         changed = True
     if changed:
@@ -538,40 +545,157 @@ def reminder_price_lines(r):
     return lines
 
 
+REPORT_GRACE_MIN = 90  # 리포트 시각이 이만큼 지나도록 못 보냈으면 포기
+
+KLINE_URLS = {
+    "spot": ["https://www.binance.com/api/v3/klines", "https://data-api.binance.vision/api/v3/klines",
+             "https://api.binance.com/api/v3/klines"],
+    "futures": ["https://www.binance.com/fapi/v1/klines", "https://fapi.binance.com/fapi/v1/klines"],
+}
+
+
+def get_klines(market, symbol, interval, start_ms, end_ms, limit=1500):
+    q = f"?symbol={symbol}&interval={interval}&startTime={start_ms}&endTime={end_ms}&limit={limit}"
+    for url in KLINE_URLS[market]:
+        try:
+            return http_json(url + q, timeout=15)
+        except Exception:
+            continue
+    return []
+
+
+def _symbol_for(r):
+    for market, sym in market_symbols(r["name"]):
+        if market == r["market"] and get_price(market, sym):
+            return sym
+    return None
+
+
+def resume_report(r, minutes):
+    """재개 후 N분 변동성 리포트 문자열. 아직 거래가 없으면 None."""
+    sym = _symbol_for(r)
+    if not sym:
+        return None
+    t = _parse_utc(r["utc"])
+    now = now_utc()
+    ms = lambda d: int(d.timestamp() * 1000)
+    # 정지 전후 1분봉: 재개 예정 16시간 전 ~ 지금
+    ks = []
+    cur = t - timedelta(hours=16)
+    while cur < now and len(ks) < 6000:
+        part = get_klines(r["market"], sym, "1m", ms(cur), ms(now))
+        if not part:
+            break
+        ks += part
+        cur = datetime.fromtimestamp(part[-1][0] / 1000 + 60, timezone.utc)
+        if len(part) < 1500:
+            break
+    traded = [k for k in ks if float(k[5]) > 0]
+    # 재개 = 재개 예정 30분 전 이후, 직전 거래와 10분 이상 비어 있는 첫 거래
+    idx = None
+    for i in range(1, len(traded)):
+        if traded[i][0] >= ms(t - timedelta(minutes=30)) and traded[i][0] - traded[i - 1][0] >= 10 * 60000:
+            idx = i
+            break
+    if idx is None:
+        return None
+    first = traded[idx]
+    r0 = first[0]
+    win = [k for k in traded[idx:] if k[0] < r0 + minutes * 60000]
+    if r0 + minutes * 60000 > ms(now) + 60000:
+        return None  # 아직 N분이 안 지남
+    p0 = float(traded[idx - 1][4])
+    p1 = float(first[1])
+    last = float(win[-1][4])
+    hi = max(win, key=lambda k: float(k[2]))
+    lo = min(win, key=lambda k: float(k[3]))
+    hi_p, lo_p = float(hi[2]), float(lo[3])
+    rng = (hi_p - lo_p) / p1 * 100
+    # 평소 1시간 고저폭: 정지 직전 7일 1시간봉 중앙값
+    hk = get_klines(r["market"], sym, "1h", int(traded[idx - 1][0]) - 7 * 86400000, int(traded[idx - 1][0]))
+    hr = sorted((float(k[2]) - float(k[3])) / float(k[1]) * 100 for k in hk if float(k[5]) > 0 and float(k[1]) > 0)
+    typ = hr[len(hr) // 2] if hr else None
+    kst = lambda ms_: datetime.fromtimestamp(ms_ / 1000, KST).strftime("%H:%M")
+    factor = r.get("factor")
+    guessed = False
+    if not factor and abs(math.log(p1 / p0)) > math.log(1.5):
+        # 비율을 모르면 가격 점프에서 가장 가까운 분할 비율(2~50배)로 추정
+        cands = [n for n in range(2, 51)] + [1 / n for n in range(2, 51)]
+        factor = min(cands, key=lambda f: abs(math.log(p1 / p0) - math.log(f)))
+        guessed = True
+    market = "선물" if r["market"] == "futures" else "현물"
+    lines = [f"<b>📊 {html.escape(r['name'])} {market} 재개 {minutes}분 후 변동성</b>", ""]
+    if factor and abs(math.log(p1 / p0) - math.log(factor)) < abs(math.log(p1 / p0)):
+        adj = p0 * factor
+        lines.append(f"정지 직전 {fmt_price(p0)} → 환산 {fmt_price(adj)} ({fmt_factor(factor)}{', 추정' if guessed else ''})")
+        lines.append(f"재개 첫 거래 {kst(r0)} KST · {fmt_price(p1)} (환산가 대비 {(p1 / adj - 1) * 100:+.1f}%)")
+    else:
+        lines.append(f"정지 직전 {fmt_price(p0)}")
+        lines.append(f"재개 첫 거래 {kst(r0)} KST · {fmt_price(p1)} ({(p1 / p0 - 1) * 100:+.1f}%)")
+    lines += [
+        f"{minutes}분 후 {fmt_price(last)} (첫 거래 대비 {(last / p1 - 1) * 100:+.1f}%)",
+        f"고가 {fmt_price(hi_p)} ({(hi_p / p1 - 1) * 100:+.1f}%, {kst(hi[0])})",
+        f"저가 {fmt_price(lo_p)} ({(lo_p / p1 - 1) * 100:+.1f}%, {kst(lo[0])})",
+    ]
+    if typ:
+        lines.append(f"고저폭 <b>{rng:.1f}%</b> — 평소 1시간 고저폭 {typ:.1f}%의 <b>{rng / typ:.1f}배</b>")
+    else:
+        lines.append(f"고저폭 <b>{rng:.1f}%</b>")
+    lines += ["", f'<a href="{DETAIL_URL.format(code=r["code"])}">공지 바로가기</a>']
+    return "\n".join(lines)
+
+
 def process_reminders(cfg):
-    """재개 N분 전이 된 리마인더를 보냄. 이미 재개 시각이 10분 넘게 지났으면 보내지 않고 정리."""
+    """재개 N분 전 리마인더와 재개 후 변동성 리포트를 보냄. 지난 일정은 정리."""
     rem = load_reminders()
     if not rem:
         return
-    lead = timedelta(minutes=int(cfg.get("resume_reminder_minutes") or 30))
+    lead = timedelta(minutes=int(cfg.get("resume_reminder_minutes") or 0))
+    reports = sorted(int(m) for m in (cfg.get("post_resume_report_minutes") or []))
+    markets = set(cfg.get("alert_markets") or ["futures"])
     now = now_utc()
     changed = False
     for key, r in list(rem.items()):
         t = _parse_utc(r["utc"])
-        if now > t + timedelta(minutes=10):
-            del rem[key]          # 지난 일정은 정리
+        if r.get("market") not in markets or now > t + timedelta(minutes=(reports[-1] if reports else 10) + REPORT_GRACE_MIN):
+            del rem[key]          # 지난 일정·받지 않는 시장은 정리
             changed = True
             continue
-        if r["sent"] or now < t - lead:
-            continue
-        mins = max(0, int((t - now).total_seconds() // 60))
-        head = f"⏰ {mins}분 후 거래 재개" if mins > 0 else "⏰ 지금 거래 재개"
-        market = "선물" if r["market"] == "futures" else ("현물" if r["market"] == "spot" else "")
-        text = "\n".join([
-            f"<b>{head}</b>",
-            "",
-            f"종목: <code>{html.escape(r['name'])}</code> {market}",
-            f"재개: {_to_kst(r['utc'])} KST" + (f" ({html.escape(r['product'])})" if r["product"] and r["market"] != "futures" else ""),
-        ] + reminder_price_lines(r) + [
-            "재개 직후 1시간은 변동성이 평소보다 크게 나왔습니다. 손절·레버리지 주의.",
-            "",
-            html.escape(r["title"]),
-            f'<a href="{DETAIL_URL.format(code=r["code"])}">공지 바로가기</a>',
-        ])
-        if tg_send(cfg, text):
-            log(f"리마인더 전송: {key}")
-            r["sent"] = True
-            changed = True
+        # 1) 재개 전 리마인더
+        if lead and not r["sent"] and t - lead <= now <= t + timedelta(minutes=10):
+            mins = max(0, int((t - now).total_seconds() // 60))
+            head = f"⏰ {mins}분 후 거래 재개" if mins > 0 else "⏰ 지금 거래 재개"
+            market = "선물" if r["market"] == "futures" else ("현물" if r["market"] == "spot" else "")
+            text = "\n".join([
+                f"<b>{head}</b>",
+                "",
+                f"종목: <code>{html.escape(r['name'])}</code> {market}",
+                f"재개: {_to_kst(r['utc'])} KST" + (f" ({html.escape(r['product'])})" if r["product"] and r["market"] != "futures" else ""),
+            ] + reminder_price_lines(r) + [
+                "재개 직후 1시간은 변동성이 평소보다 크게 나왔습니다. 손절·레버리지 주의.",
+                "",
+                html.escape(r["title"]),
+                f'<a href="{DETAIL_URL.format(code=r["code"])}">공지 바로가기</a>',
+            ])
+            if tg_send(cfg, text):
+                log(f"리마인더 전송: {key}")
+                r["sent"] = True
+                changed = True
+        # 2) 재개 후 변동성 리포트 (늦게 확인했으면 가장 최근 것 하나만)
+        sent = r.setdefault("reports_sent", [])
+        due = [m for m in reports if m not in sent and now >= t + timedelta(minutes=m)
+               and now <= t + timedelta(minutes=m + REPORT_GRACE_MIN)]
+        if due:
+            m = due[-1]
+            try:
+                text = resume_report(r, m)
+            except Exception as e:
+                log(f"재개 후 리포트 오류 ({key}): {e}")
+                text = None
+            if text and tg_send(cfg, text):
+                log(f"재개 후 {m}분 리포트 전송: {key}")
+                sent.extend(x for x in reports if x <= m and x not in sent)
+                changed = True
     if changed:
         save_reminders(rem)
 
