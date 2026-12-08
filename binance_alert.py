@@ -33,6 +33,7 @@ if hasattr(sys.stdout, "reconfigure"):
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 STATE_PATH = BASE_DIR / "seen_ids.json"
+REMINDERS_PATH = BASE_DIR / "reminders.json"
 
 LIST_URL = (
     "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
@@ -87,6 +88,8 @@ DEFAULT_CONFIG = {
     "enabled_categories": ["delisting", "monitoring", "split", "contract", "listing"],
     # 이 분류는 공지 본문에서 거래정지/재개 일정을 뽑아 메시지에 추가
     "schedule_categories": ["split", "contract"],
+    # 거래 재개 몇 분 전에 리마인더를 보낼지 (0 이면 끔). GitHub Actions는 5~15분 늦을 수 있음
+    "resume_reminder_minutes": 30,
     # 제목에 이 단어가 있으면 무조건 알림 (예: 관심 종목 티커)
     "extra_keywords": [],
     # 제목에 이 단어가 있으면 무시
@@ -231,7 +234,11 @@ def _to_kst(utc_str):
 
 
 def extract_schedule(code, limit=10):
-    """공지 본문의 'Key Timeline' 표나 문장에서 정지/재개 일정을 뽑아 [(utc, 줄)] 로 반환."""
+    """공지 본문의 'Key Timeline' 표나 문장에서 정지/재개 일정을 뽑아 반환.
+
+    각 항목: {"utc": "YYYY-MM-DD HH:MM", "label": "▶️ 재개", "product": "...",
+              "market": "spot"|"futures"|"other", "after": bool, "line": 표시용 문자열}
+    """
     d = http_json(DETAIL_API.format(code=code))["data"]
     try:
         tree = json.loads(d["body"])
@@ -239,7 +246,7 @@ def extract_schedule(code, limit=10):
         return []
     items = []
 
-    # 1) 표: 시간(UTC) | 상품 | 이벤트
+    # 1) 표: 시간(UTC) | 상품 | 이벤트   또는 선물 표: 기간 | 설명 | TRADING_HALT 등 상태
     rows = []
     _walk(tree, "tr", rows)
     for tr in rows:
@@ -249,31 +256,40 @@ def extract_schedule(code, limit=10):
         if len(texts) < 3:
             continue
         m = re.search(UTC_TIME, texts[0])
-        futures_row = "TRADING" in texts[2]  # 선물 표: 기간 | 설명 | TRADING_HALT 등 상태
+        futures_row = "TRADING" in texts[2]
         label = _event_label(texts[1] + " " + texts[2] if futures_row else texts[2])
         if not m or not label:
             continue
-        after = " 이후" if texts[0].lower().startswith("after") else ""
-        suffix = " · 선물" if futures_row else f" · {texts[1]}"
-        items.append((m.group(1), f"{_to_kst(m.group(1))}{after}  {label}{suffix}"))
+        after = texts[0].lower().startswith("after")
+        if futures_row:
+            product, market = "선물", "futures"
+        else:
+            product = texts[1]
+            market = "spot" if re.search(r"\bspot\b", product, re.I) else "other"
+        items.append({"utc": m.group(1), "label": label, "product": product,
+                      "market": market, "after": after})
 
     # 2) 표가 없으면 문장에서: "... will resume at 2026-12-08 02:30 (UTC)."
     if not items:
         text = _clean(_node_text(tree).replace("\n", ". "))
+        futures = "futures" in (d.get("title") or "").lower()
         for sentence in re.split(r"(?<=[.!?])\s+", text):
             if sentence.lower().startswith(("example", "note", "if the users")):
                 continue
             for m in re.finditer(UTC_TIME + r" \(UTC\)", sentence):
                 label = _event_label(sentence)
                 if label:
-                    items.append((m.group(1), f"{_to_kst(m.group(1))}  {label}"))
+                    items.append({"utc": m.group(1), "label": label, "product": "선물" if futures else "",
+                                  "market": "futures" if futures else "other", "after": False})
                     break
 
     seen, out = set(), []
-    for utc, line in sorted(items):
-        if line not in seen:
-            seen.add(line)
-            out.append(line)
+    for it in sorted(items, key=lambda x: x["utc"]):
+        it["line"] = (f"{_to_kst(it['utc'])}{' 이후' if it['after'] else ''}  {it['label']}"
+                      + (f" · {it['product']}" if it["product"] else ""))
+        if it["line"] not in seen:
+            seen.add(it["line"])
+            out.append(it)
     return out[:limit]
 
 
@@ -289,19 +305,105 @@ def extract_tickers(title):
     return out
 
 
-def format_message(article, result, cfg):
-    key, label = result
-    schedule = []
-    if key in cfg.get("schedule_categories", []):
-        try:
-            schedule = extract_schedule(article["code"])
-        except Exception as e:
-            log(f"본문 일정 추출 실패 ({article['code']}): {e}")
-    text = _format_message(article, label)
+def get_schedule(article, result, cfg):
+    if result[0] not in cfg.get("schedule_categories", []):
+        return []
+    try:
+        return extract_schedule(article["code"])
+    except Exception as e:
+        log(f"본문 일정 추출 실패 ({article['code']}): {e}")
+        return []
+
+
+def format_message(article, result, cfg, schedule=None):
+    if schedule is None:
+        schedule = get_schedule(article, result, cfg)
+    text = _format_message(article, result[1])
     if schedule:
-        block = "\n".join(html.escape(s) for s in schedule)
+        block = "\n".join(html.escape(it["line"]) for it in schedule)
         text = text.replace("\n분류:", f"\n<b>일정 (KST)</b>\n<pre>{block}</pre>\n분류:", 1)
     return text
+
+
+# ---------------------------------------------------------------- 재개 전 리마인더
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def _parse_utc(s):
+    return datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+
+
+def load_reminders():
+    if REMINDERS_PATH.exists():
+        return json.loads(REMINDERS_PATH.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_reminders(rem):
+    REMINDERS_PATH.write_text(json.dumps(rem, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def add_reminders(article, schedule, cfg):
+    """일정 중 거래 재개(현물/선물)를 리마인더로 등록. 같은 종목·시장은 최신 공지로 덮어씀(연기/조기완료 반영)."""
+    if not cfg.get("resume_reminder_minutes"):
+        return
+    resumes = [it for it in schedule if "재개" in it["label"] and not it["after"]]
+    trading = [it for it in resumes if it["market"] in ("spot", "futures")]
+    if not trading and resumes:
+        trading = resumes[:1]
+    tickers = extract_tickers(article["title"])
+    name = tickers[0] if tickers else article["title"][:40]
+    rem = load_reminders()
+    changed = False
+    for it in trading:
+        if _parse_utc(it["utc"]) <= now_utc():
+            continue
+        key = f"{name}:{it['market']}"
+        rem[key] = {"name": name, "utc": it["utc"], "product": it["product"], "market": it["market"],
+                    "title": article["title"], "code": article["code"], "sent": False}
+        log(f"리마인더 등록: {key} → {_to_kst(it['utc'])} KST")
+        changed = True
+    if changed:
+        save_reminders(rem)
+
+
+def process_reminders(cfg):
+    """재개 N분 전이 된 리마인더를 보냄. 이미 재개 시각이 10분 넘게 지났으면 보내지 않고 정리."""
+    rem = load_reminders()
+    if not rem:
+        return
+    lead = timedelta(minutes=int(cfg.get("resume_reminder_minutes") or 30))
+    now = now_utc()
+    changed = False
+    for key, r in list(rem.items()):
+        t = _parse_utc(r["utc"])
+        if now > t + timedelta(minutes=10):
+            del rem[key]          # 지난 일정은 정리
+            changed = True
+            continue
+        if r["sent"] or now < t - lead:
+            continue
+        mins = max(0, int((t - now).total_seconds() // 60))
+        head = f"⏰ {mins}분 후 거래 재개" if mins > 0 else "⏰ 지금 거래 재개"
+        market = "선물" if r["market"] == "futures" else ("현물" if r["market"] == "spot" else "")
+        text = "\n".join([
+            f"<b>{head}</b>",
+            "",
+            f"종목: <code>{html.escape(r['name'])}</code> {market}",
+            f"재개: {_to_kst(r['utc'])} KST" + (f" ({html.escape(r['product'])})" if r["product"] and r["market"] != "futures" else ""),
+            "재개 직후 1시간은 변동성이 평소보다 크게 나왔습니다. 손절·레버리지 주의.",
+            "",
+            html.escape(r["title"]),
+            f'<a href="{DETAIL_URL.format(code=r["code"])}">공지 바로가기</a>',
+        ])
+        if tg_send(cfg, text):
+            log(f"리마인더 전송: {key}")
+            r["sent"] = True
+            changed = True
+    if changed:
+        save_reminders(rem)
 
 
 def _format_message(article, label):
@@ -404,6 +506,10 @@ def load_or_seed_seen(cfg):
 
 def check_once(cfg, seen):
     """새 공지를 한 번 확인하고 알림을 보냄. 전송 실패한 공지는 다음 확인 때 재시도."""
+    try:
+        process_reminders(cfg)
+    except Exception as e:
+        log(f"리마인더 처리 오류: {e}")
     articles = fetch_articles(cfg["catalog_ids"])
     changed = False
     for a in articles:
@@ -412,8 +518,10 @@ def check_once(cfg, seen):
         result = classify(a, cfg)
         if result:
             log(f"알림: {result[1]} | {a['title']}")
-            if not tg_send(cfg, format_message(a, result, cfg)):
+            schedule = get_schedule(a, result, cfg)
+            if not tg_send(cfg, format_message(a, result, cfg, schedule)):
                 continue
+            add_reminders(a, schedule, cfg)
         else:
             log(f"건너뜀: {a['title']}")
         seen.add(a["id"])
@@ -452,10 +560,15 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="현재 공지의 분류 결과만 출력")
     p.add_argument("--send-recent", type=int, metavar="N", help="최근 매칭 공지 N개를 전송")
     p.add_argument("--once", action="store_true", help="한 번만 확인하고 종료 (GitHub Actions 용)")
+    p.add_argument("--remind-from", metavar="CODE", help="이미 지난 공지(코드)의 재개 일정을 리마인더로 등록")
     args = p.parse_args()
     cfg = load_config()
 
-    if args.once:
+    if args.remind_from:
+        d = http_json(DETAIL_API.format(code=args.remind_from))["data"]
+        art = {"code": args.remind_from, "title": d["title"]}
+        add_reminders(art, extract_schedule(args.remind_from), cfg)
+    elif args.once:
         check_ready(cfg)
         seen = load_seen()
         if seen is None:

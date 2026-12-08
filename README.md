@@ -24,12 +24,20 @@
 첫 실행 때는 지금 올라와 있는 공지를 기준점으로 저장하고, 그 뒤에 올라오는 새 공지만 보냅니다.
 최근 공지로 미리 보고 싶으면 `python binance_alert.py --send-recent 3`.
 
+## 거래 재개 리마인더
+
+주식분할·계약 단위 조정 공지가 오면 본문의 일정표에서 현물/선물 **거래 재개 시각**을 뽑아
+`reminders.json` 에 저장하고, 재개 30분 전쯤 `⏰ N분 후 거래 재개` 메시지를 한 번 더 보냅니다.
+연기·조기완료 공지가 나오면 같은 종목의 재개 시각을 새 시각으로 덮어씁니다.
+이미 지나간 공지의 재개 일정을 등록하려면: `python binance_alert.py --remind-from <공지코드>`
+
 ## config.json 옵션
 
 - `poll_interval_sec`: 확인 간격(초)
 - `enabled_categories`: 받을 분류. 예) 배당을 끄려면 `"dividend"` 삭제
 - `extra_keywords`: 이 단어가 제목에 있으면 무조건 알림 (예: `["SNXX", "NVDA"]`)
 - `exclude_keywords`: 이 단어가 있으면 무시 (예: `["Binance Alpha"]`)
+- `resume_reminder_minutes`: 재개 몇 분 전에 리마인더를 보낼지 (0 = 끔)
 - `always_send_catalog_ids`: 키워드와 상관없이 모두 보낼 게시판 (48 신규상장, 161 상장폐지)
 
 ## GitHub Actions로 24시간 실행 (PC 꺼져도 동작)
