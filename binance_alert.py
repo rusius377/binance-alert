@@ -14,6 +14,8 @@
 """
 
 import argparse
+import functools
+import math
 import html
 import json
 import os
@@ -233,13 +235,26 @@ def _to_kst(utc_str):
     return t.astimezone(KST).strftime("%m-%d %H:%M")
 
 
+@functools.lru_cache(maxsize=64)
+def fetch_detail(code):
+    return http_json(DETAIL_API.format(code=code))["data"]
+
+
+def detail_text(code):
+    d = fetch_detail(code)
+    try:
+        return _clean(_node_text(json.loads(d["body"])))
+    except Exception:
+        return _clean(re.sub(r"<[^>]+>", " ", d.get("body") or ""))
+
+
 def extract_schedule(code, limit=10):
     """공지 본문의 'Key Timeline' 표나 문장에서 정지/재개 일정을 뽑아 반환.
 
     각 항목: {"utc": "YYYY-MM-DD HH:MM", "label": "▶️ 재개", "product": "...",
               "market": "spot"|"futures"|"other", "after": bool, "line": 표시용 문자열}
     """
-    d = http_json(DETAIL_API.format(code=code))["data"]
+    d = fetch_detail(code)
     try:
         tree = json.loads(d["body"])
     except Exception:
@@ -293,6 +308,109 @@ def extract_schedule(code, limit=10):
     return out[:limit]
 
 
+# ---------------------------------------------------------------- 분할 환산 가격
+
+_WORDNUM = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_WORDNUM.update({"thirty": 30, "forty": 40, "fifty": 50, "hundred": 100})
+_NUM = r"(\d+|" + "|".join(_WORDNUM) + r")"
+
+
+def _num(s):
+    return float(s) if s[0].isdigit() else float(_WORDNUM[s.lower()])
+
+
+def parse_price_factor(title, body_text=""):
+    """분할 후 가격 = 분할 전 가격 × factor. 모르면 None.
+    1-for-8 역분할 → 8, 8-for-1 분할 → 1/8, 선물 'Adjustment Scale Factor 0.125' → 1/0.125."""
+    m = re.search(r"Scale Factor\s*([0-9]*\.?[0-9]+)", body_text)
+    if m and float(m.group(1)) > 0:
+        return 1 / float(m.group(1))
+    for text in (title, body_text):
+        m = re.search(r"\b" + _NUM + r"[- ]for[- ]" + _NUM + r"\b", text, re.I)
+        if m:
+            a, b = _num(m.group(1)), _num(m.group(2))
+            if a > 0 and b > 0 and a != b:
+                return b / a
+    return None
+
+
+def fmt_factor(f):
+    return f"×{f:.4g}" if f >= 1 else f"÷{1 / f:.4g}"
+
+
+def fmt_price(p):
+    return f"{p:,.6g}" if p < 1000 else f"{p:,.2f}"
+
+
+PRICE_URLS = {
+    # GitHub(미국) 서버에서도 되도록 www.binance.com 경유 주소를 먼저 시도
+    "spot": ["https://www.binance.com/api/v3/ticker/price?symbol={s}",
+             "https://data-api.binance.vision/api/v3/ticker/price?symbol={s}",
+             "https://api.binance.com/api/v3/ticker/price?symbol={s}"],
+    "futures": ["https://www.binance.com/fapi/v1/ticker/price?symbol={s}",
+                "https://fapi.binance.com/fapi/v1/ticker/price?symbol={s}"],
+}
+
+
+def get_price(market, symbol):
+    for url in PRICE_URLS[market]:
+        try:
+            return float(http_json(url.format(s=symbol), timeout=10)["price"])
+        except Exception:
+            continue
+    return None
+
+
+def market_symbols(ticker):
+    """티커 → [(시장, 심볼)] 후보. 'SNXX' → 현물 SNXXBUSDT(bStocks)/SNXXUSDT, 선물 SNXXUSDT."""
+    base = ticker[:-4] if ticker.endswith("USDT") else ticker
+    return [("spot", base + "BUSDT"), ("spot", base + "USDT"), ("futures", base + "USDT")]
+
+
+def current_prices(ticker):
+    """{시장: (심볼, 가격)} — 시장마다 처음 조회되는 심볼 하나."""
+    out = {}
+    for market, sym in market_symbols(ticker):
+        if market in out:
+            continue
+        p = get_price(market, sym)
+        if p:
+            out[market] = (sym, p)
+    return out
+
+
+def _already_adjusted(fut, spot, factor):
+    # 선물이 먼저 재개됐으면 선물/현물 비율이 factor 에 가깝다
+    r = math.log(fut / spot)
+    return abs(r - math.log(factor)) < abs(r)
+
+
+def conversion_lines(article, schedule, factor):
+    """공지 알림용: 아직 분할 반영 전인 시장의 현재가 → 환산가."""
+    tickers = extract_tickers(article["title"])
+    if not factor or not tickers:
+        return []
+    now = now_utc()
+    if schedule and all(_parse_utc(it["utc"]) <= now for it in schedule):
+        return []  # 일정이 모두 지난 '완료' 공지 → 이미 분할 반영된 가격
+    prices = current_prices(tickers[0])
+    lines = []
+    for market, name in (("spot", "현물"), ("futures", "선물")):
+        if market not in prices:
+            continue
+        sym, p = prices[market]
+        resumed = [it for it in schedule if it["market"] == market and "재개" in it["label"]
+                   and _parse_utc(it["utc"]) <= now]
+        if resumed:
+            continue
+        if market == "futures" and "spot" in prices and _already_adjusted(p, prices["spot"][1], factor):
+            continue
+        lines.append(f"{name} {sym}  {fmt_price(p)} → {fmt_price(p * factor)}")
+    return lines
+
+
 def extract_tickers(title):
     # "Monad (MON)", "(SNXX)", "GLMR, PORTO" 같은 표기에서 티커 추출
     found = re.findall(r"\(([A-Z0-9]{2,12})\)", title)
@@ -315,13 +433,36 @@ def get_schedule(article, result, cfg):
         return []
 
 
-def format_message(article, result, cfg, schedule=None):
+def get_factor(article, result, cfg):
+    if result[0] not in cfg.get("schedule_categories", []):
+        return None
+    try:
+        return parse_price_factor(article["title"], detail_text(article["code"]))
+    except Exception as e:
+        log(f"분할 비율 추출 실패 ({article['code']}): {e}")
+        return None
+
+
+def format_message(article, result, cfg, schedule=None, factor=None):
     if schedule is None:
         schedule = get_schedule(article, result, cfg)
     text = _format_message(article, result[1])
+    extra = ""
     if schedule:
         block = "\n".join(html.escape(it["line"]) for it in schedule)
-        text = text.replace("\n분류:", f"\n<b>일정 (KST)</b>\n<pre>{block}</pre>\n분류:", 1)
+        extra += f"\n<b>일정 (KST)</b>\n<pre>{block}</pre>"
+    if factor:
+        try:
+            conv = conversion_lines(article, schedule, factor)
+        except Exception as e:
+            log(f"환산 가격 조회 실패: {e}")
+            conv = []
+        if conv:
+            block = "\n".join(html.escape(c) for c in conv)
+            extra += (f"\n<b>분할 환산 가격 ({fmt_factor(factor)})</b>  현재가 → 분할 후 같은 가치\n"
+                      f"<pre>{block}</pre>")
+    if extra:
+        text = text.replace("\n분류:", extra + "\n분류:", 1)
     return text
 
 
@@ -345,7 +486,7 @@ def save_reminders(rem):
     REMINDERS_PATH.write_text(json.dumps(rem, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
-def add_reminders(article, schedule, cfg):
+def add_reminders(article, schedule, cfg, factor=None):
     """일정 중 거래 재개(현물/선물)를 리마인더로 등록. 같은 종목·시장은 최신 공지로 덮어씀(연기/조기완료 반영)."""
     if not cfg.get("resume_reminder_minutes"):
         return
@@ -362,11 +503,39 @@ def add_reminders(article, schedule, cfg):
             continue
         key = f"{name}:{it['market']}"
         rem[key] = {"name": name, "utc": it["utc"], "product": it["product"], "market": it["market"],
-                    "title": article["title"], "code": article["code"], "sent": False}
+                    "title": article["title"], "code": article["code"], "factor": factor, "sent": False}
         log(f"리마인더 등록: {key} → {_to_kst(it['utc'])} KST")
         changed = True
     if changed:
         save_reminders(rem)
+
+
+def reminder_price_lines(r):
+    """리마인더용: 정지 직전 가격과 분할 환산 가격, 먼저 재개된 다른 시장 가격(참고)."""
+    factor = r.get("factor")
+    if not factor or r["market"] not in ("spot", "futures"):
+        return []
+    try:
+        prices = current_prices(r["name"])
+    except Exception:
+        return []
+    if r["market"] not in prices:
+        return []
+    sym, p = prices[r["market"]]
+    other = "futures" if r["market"] == "spot" else "spot"
+    if r["market"] == "futures" and "spot" in prices and _already_adjusted(p, prices["spot"][1], factor):
+        return []  # 이미 분할 반영된 가격이면 환산하지 않음
+    lines = ["",
+             f"<b>분할 환산 ({fmt_factor(factor)})</b>",
+             f"정지 직전 {html.escape(sym)}: {fmt_price(p)} → 환산 <b>{fmt_price(p * factor)}</b>"]
+    if other in prices:
+        osym, op = prices[other]
+        adjusted = op if (other == "futures" and _already_adjusted(op, p, factor)) else None
+        if adjusted:
+            gap = (adjusted / (p * factor) - 1) * 100
+            lines.append(f"참고: 먼저 재개된 선물 {html.escape(osym)} {fmt_price(adjusted)} (환산가 대비 {gap:+.1f}%)")
+    lines.append("")
+    return lines
 
 
 def process_reminders(cfg):
@@ -393,6 +562,7 @@ def process_reminders(cfg):
             "",
             f"종목: <code>{html.escape(r['name'])}</code> {market}",
             f"재개: {_to_kst(r['utc'])} KST" + (f" ({html.escape(r['product'])})" if r["product"] and r["market"] != "futures" else ""),
+        ] + reminder_price_lines(r) + [
             "재개 직후 1시간은 변동성이 평소보다 크게 나왔습니다. 손절·레버리지 주의.",
             "",
             html.escape(r["title"]),
@@ -519,9 +689,10 @@ def check_once(cfg, seen):
         if result:
             log(f"알림: {result[1]} | {a['title']}")
             schedule = get_schedule(a, result, cfg)
-            if not tg_send(cfg, format_message(a, result, cfg, schedule)):
+            factor = get_factor(a, result, cfg)
+            if not tg_send(cfg, format_message(a, result, cfg, schedule, factor)):
                 continue
-            add_reminders(a, schedule, cfg)
+            add_reminders(a, schedule, cfg, factor)
         else:
             log(f"건너뜀: {a['title']}")
         seen.add(a["id"])
@@ -567,7 +738,8 @@ def main():
     if args.remind_from:
         d = http_json(DETAIL_API.format(code=args.remind_from))["data"]
         art = {"code": args.remind_from, "title": d["title"]}
-        add_reminders(art, extract_schedule(args.remind_from), cfg)
+        factor = parse_price_factor(d["title"], detail_text(args.remind_from))
+        add_reminders(art, extract_schedule(args.remind_from), cfg, factor)
     elif args.once:
         check_ready(cfg)
         seen = load_seen()
@@ -582,7 +754,10 @@ def main():
         tg_get_chat_id(cfg)
     elif args.test:
         check_ready(cfg)
-        ok = tg_send(cfg, "✅ <b>바이낸스 공지 알림 봇</b> 연결 테스트 성공")
+        spot, fut = get_price("spot", "BTCUSDT"), get_price("futures", "BTCUSDT")
+        status = f"가격 조회: 현물 {'OK' if spot else '실패'} / 선물 {'OK' if fut else '실패'}"
+        log(status)
+        ok = tg_send(cfg, f"✅ <b>바이낸스 공지 알림 봇</b> 연결 테스트 성공\n{status}")
         log("전송 성공" if ok else "전송 실패")
     elif args.dry_run:
         for a in fetch_articles(cfg["catalog_ids"]):
