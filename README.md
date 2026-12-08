@@ -9,7 +9,7 @@
 | ⚠️ 모니터링 태그 | Monitoring Tag 추가 |
 | ✂️ 주식분할/역분할 | SNXX 1-for-8 Reverse Stock Split |
 | 📐 컨트랙트/토큰 조정 | SNXXUSDT Contract Size 조정, 토큰 스왑/머지 |
-| 💵 배당 | bStocks Cash Dividend |
+| 💵 배당 (기본 꺼짐) | bStocks Cash Dividend |
 | 🆕 신규상장 | Will List / Will Add / 신규 선물 |
 
 ## 설정

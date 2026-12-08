@@ -83,8 +83,10 @@ DEFAULT_CONFIG = {
     "catalog_ids": [CAT_NEW_LISTING, CAT_LATEST_NEWS, CAT_DELISTING, CAT_MAINTENANCE],
     # 키워드가 안 맞아도 무조건 보낼 카테고리 (신규상장/상장폐지 게시판)
     "always_send_catalog_ids": [CAT_NEW_LISTING, CAT_DELISTING],
-    # 받을 분류 (빼고 싶은 것은 지우세요)
-    "enabled_categories": ["delisting", "monitoring", "split", "contract", "dividend", "listing"],
+    # 받을 분류 (빼고 싶은 것은 지우세요). 배당("dividend")은 가격 영향이 없어 기본 제외
+    "enabled_categories": ["delisting", "monitoring", "split", "contract", "listing"],
+    # 이 분류는 공지 본문에서 거래정지/재개 일정을 뽑아 메시지에 추가
+    "schedule_categories": ["split", "contract"],
     # 제목에 이 단어가 있으면 무조건 알림 (예: 관심 종목 티커)
     "extra_keywords": [],
     # 제목에 이 단어가 있으면 무시
@@ -153,19 +155,126 @@ def fetch_articles(catalog_ids, page_size=20):
 
 
 def classify(article, cfg):
-    """알림 대상이면 라벨을, 아니면 None."""
+    """알림 대상이면 (분류키, 라벨), 아니면 None."""
     title = article["title"].lower()
     if any(k.lower() in title for k in cfg["exclude_keywords"]):
         return None
+    if any(k.lower() in title for k in cfg["extra_keywords"]):
+        return ("extra", "⭐ 관심 키워드")
     enabled = set(cfg["enabled_categories"])
     for key, label, patterns in RULES:
-        if key in enabled and any(re.search(p, title) for p in patterns):
-            return label
-    if any(k.lower() in title for k in cfg["extra_keywords"]):
-        return "⭐ 관심 키워드"
+        if any(re.search(p, title) for p in patterns):
+            # 꺼둔 분류(예: 배당)에 해당하면 게시판과 상관없이 보내지 않음
+            return (key, label) if key in enabled else None
     if article["catalog_id"] in cfg["always_send_catalog_ids"]:
-        return "🚨 상장폐지" if article["catalog_id"] == CAT_DELISTING else "🆕 신규상장"
+        if article["catalog_id"] == CAT_DELISTING:
+            return ("delisting", "🚨 상장폐지")
+        return ("listing", "🆕 신규상장")
     return None
+
+
+# ---------------------------------------------------------------- 공지 본문 일정 추출
+
+DETAIL_API = "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query?articleCode={code}"
+UTC_TIME = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})"
+
+# (정규식, 표시) — 위에서부터 먼저 맞는 것
+SCHEDULE_EVENTS = [
+    (r"resum", "▶️ 재개"),
+    (r"suspen|halt|commenc", "⛔ 정지"),
+    (r"liquidat", "💥 마진 담보 청산"),
+    (r"snapshot", "📸 보유량 스냅샷"),
+    (r"cancel[- ]only", "⏸ 주문취소만 가능"),
+    (r"complete", "⏳ 조정 완료"),
+]
+
+
+def _node_text(node):
+    if isinstance(node, list):
+        return "".join(_node_text(n) for n in node)
+    if not isinstance(node, dict):
+        return ""
+    if node.get("node") == "text":
+        return node.get("text", "")
+    inner = _node_text(node.get("child") or node.get("children") or [])
+    if node.get("tag") in ("p", "li", "br", "h1", "h2", "h3", "h4"):
+        inner += "\n"
+    return inner
+
+
+def _walk(node, tag, out):
+    if isinstance(node, list):
+        for n in node:
+            _walk(n, tag, out)
+    elif isinstance(node, dict):
+        if node.get("tag") == tag:
+            out.append(node)
+            return
+        _walk(node.get("child") or node.get("children") or [], tag, out)
+
+
+def _clean(s):
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def _event_label(text):
+    t = text.lower()
+    for pat, label in SCHEDULE_EVENTS:
+        if re.search(pat, t):
+            return label
+    return None
+
+
+def _to_kst(utc_str):
+    t = datetime.strptime(utc_str, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    return t.astimezone(KST).strftime("%m-%d %H:%M")
+
+
+def extract_schedule(code, limit=10):
+    """공지 본문의 'Key Timeline' 표나 문장에서 정지/재개 일정을 뽑아 [(utc, 줄)] 로 반환."""
+    d = http_json(DETAIL_API.format(code=code))["data"]
+    try:
+        tree = json.loads(d["body"])
+    except Exception:
+        return []
+    items = []
+
+    # 1) 표: 시간(UTC) | 상품 | 이벤트
+    rows = []
+    _walk(tree, "tr", rows)
+    for tr in rows:
+        cells = []
+        _walk(tr.get("child") or [], "td", cells)
+        texts = [_clean(_node_text(c)) for c in cells]
+        if len(texts) < 3:
+            continue
+        m = re.search(UTC_TIME, texts[0])
+        futures_row = "TRADING" in texts[2]  # 선물 표: 기간 | 설명 | TRADING_HALT 등 상태
+        label = _event_label(texts[1] + " " + texts[2] if futures_row else texts[2])
+        if not m or not label:
+            continue
+        after = " 이후" if texts[0].lower().startswith("after") else ""
+        suffix = " · 선물" if futures_row else f" · {texts[1]}"
+        items.append((m.group(1), f"{_to_kst(m.group(1))}{after}  {label}{suffix}"))
+
+    # 2) 표가 없으면 문장에서: "... will resume at 2026-12-08 02:30 (UTC)."
+    if not items:
+        text = _clean(_node_text(tree).replace("\n", ". "))
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            if sentence.lower().startswith(("example", "note", "if the users")):
+                continue
+            for m in re.finditer(UTC_TIME + r" \(UTC\)", sentence):
+                label = _event_label(sentence)
+                if label:
+                    items.append((m.group(1), f"{_to_kst(m.group(1))}  {label}"))
+                    break
+
+    seen, out = set(), []
+    for utc, line in sorted(items):
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out[:limit]
 
 
 def extract_tickers(title):
@@ -180,7 +289,22 @@ def extract_tickers(title):
     return out
 
 
-def format_message(article, label):
+def format_message(article, result, cfg):
+    key, label = result
+    schedule = []
+    if key in cfg.get("schedule_categories", []):
+        try:
+            schedule = extract_schedule(article["code"])
+        except Exception as e:
+            log(f"본문 일정 추출 실패 ({article['code']}): {e}")
+    text = _format_message(article, label)
+    if schedule:
+        block = "\n".join(html.escape(s) for s in schedule)
+        text = text.replace("\n분류:", f"\n<b>일정 (KST)</b>\n<pre>{block}</pre>\n분류:", 1)
+    return text
+
+
+def _format_message(article, label):
     when = ""
     if article["release"]:
         when = datetime.fromtimestamp(article["release"] / 1000, KST).strftime("%Y-%m-%d %H:%M KST")
@@ -285,10 +409,10 @@ def check_once(cfg, seen):
     for a in articles:
         if a["id"] in seen:
             continue
-        label = classify(a, cfg)
-        if label:
-            log(f"알림: {label} | {a['title']}")
-            if not tg_send(cfg, format_message(a, label)):
+        result = classify(a, cfg)
+        if result:
+            log(f"알림: {result[1]} | {a['title']}")
+            if not tg_send(cfg, format_message(a, result, cfg)):
                 continue
         else:
             log(f"건너뜀: {a['title']}")
@@ -349,15 +473,15 @@ def main():
         log("전송 성공" if ok else "전송 실패")
     elif args.dry_run:
         for a in fetch_articles(cfg["catalog_ids"]):
-            label = classify(a, cfg)
-            mark = label if label else "  (제외)"
+            result = classify(a, cfg)
+            mark = result[1] if result else "  (제외)"
             print(f"{mark:<16} [{a['catalog_id']}] {a['title']}")
     elif args.send_recent:
         check_ready(cfg)
         matched = [(a, classify(a, cfg)) for a in fetch_articles(cfg["catalog_ids"])]
         matched = [(a, l) for a, l in matched if l][-args.send_recent:]
         for a, l in matched:
-            tg_send(cfg, format_message(a, l))
+            tg_send(cfg, format_message(a, l, cfg))
             log(f"전송: {a['title']}")
     else:
         run(cfg)
