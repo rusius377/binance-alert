@@ -1,1 +1,13 @@
-{}
+{
+ "CYPHUSDT:futures": {
+  "name": "CYPHUSDT",
+  "utc": "2026-12-11 02:45",
+  "product": "선물",
+  "market": "futures",
+  "title": "Binance Futures Will Adjust The Contract Size of USDⓈ-Margined CYPHUSDT Perpetual Contract (2026-12-11)",
+  "code": "d7a62e6433ef42158d4ada6648c3ba3d",
+  "factor": 10.0,
+  "sent": false,
+  "reports_sent": []
+ }
+}
